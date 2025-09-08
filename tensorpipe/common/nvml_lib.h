@@ -10,7 +10,11 @@
 
 #include <memory>
 
+#if defined(TP_USE_ROCM)
+#include <rocm_smi/rocm_smi.h>
+#else
 #include <nvml.h>
+#endif
 
 #include <tensorpipe/common/defs.h>
 #include <tensorpipe/common/dl.h>
@@ -29,6 +33,41 @@ namespace tensorpipe {
 
 // Master list of all symbols we care about from libnvidia-ml.
 
+#if defined(TP_USE_ROCM)
+#define TP_FORALL_NVML_SYMBOLS(_)                                             \
+  _(tp_rsmi_deviceGetComputeRunningProcesses,                                 \
+    rsmi_compute_process_info_get,                                            \
+    rsmi_status_t,                                                            \
+    (rsmi_process_info_t*, uint32_t*))                                        \
+  _(tp_rsmi_deviceGetRunningComputeGpus,                                             \
+    rsmi_compute_process_gpus_get,                                            \
+    rsmi_status_t,                                                            \
+    (uint32_t, uint32_t*, uint32_t*))                                         \
+  _(tp_rsmi_deviceGetCount_v2,                                                \
+    rsmi_num_monitor_devices,                                                 \
+    rsmi_status_t,                                                            \
+    (uint32_t*))                                                              \
+  _(tp_rsmi_deviceGetP2PStatus,                                               \
+    rsmi_is_P2P_accessible,                                                   \
+    rsmi_status_t,                                                            \
+    (uint32_t, uint32_t, bool*))                                              \
+  _(tp_rsmi_deviceGetUUID,                                                    \
+    rsmi_dev_unique_id_get,                                                   \
+    rsmi_status_t,                                                            \
+    (uint32_t, uint64_t*))                                                    \
+  _(tp_rsmi_errorString,                                                      \
+    rsmi_status_string,                                                       \
+    rsmi_status_t,                                                            \
+    (rsmi_status_t, const char **))                                           \
+  _(tp_rsmi_init,                                                             \
+    rsmi_init,                                                                \
+    rsmi_status_t,                                                            \
+    (uint64_t))                                                               \
+  _(tp_rsmi_shutdown,                                                         \
+    rsmi_shut_down,                                                           \
+    rsmi_status_t,                                                            \
+    (void))
+#else
 #define TP_FORALL_NVML_SYMBOLS(_)                                             \
   _(deviceGetComputeRunningProcesses,                                         \
     nvmlDeviceGetComputeRunningProcesses,                                     \
@@ -54,6 +93,17 @@ namespace tensorpipe {
   _(errorString, nvmlErrorString, const char*, (nvmlReturn_t))                \
   _(init_v2, nvmlInit_v2, nvmlReturn_t, ())                                   \
   _(shutdown, nvmlShutdown, nvmlReturn_t, ())
+#endif
+
+#ifdef TP_USE_ROCM
+#define NVML_DEVICE_UUID_BUFFER_SIZE 8
+#endif
+
+#if defined(TP_USE_CUDA)
+#define SMI_LIB_NAME "libnvidia-ml.so.1"
+#elif defined(TP_USE_ROCM)
+#define SMI_LIB_NAME "librocm_smi64.so"
+#endif
 
 // Wrapper for libnvidia-ml.
 
@@ -108,7 +158,7 @@ class NvmlLib {
     // through this handle and are not exposed (a.k.a., "leaked") to other
     // shared objects.
     std::tie(error, dlhandle) = DynamicLibraryHandle::create(
-        "libnvidia-ml.so.1", RTLD_LOCAL | RTLD_LAZY);
+        SMI_LIB_NAME, RTLD_LOCAL | RTLD_LAZY);
     if (error) {
       return std::make_tuple(std::move(error), NvmlLib());
     }
@@ -149,6 +199,79 @@ class NvmlLib {
       TP_NVML_CHECK(*this, shutdown());
     }
   }
+
+// #define TP_USE_ROCM
+#if defined(TP_USE_ROCM)
+  rsmi_status_t deviceGetComputeRunningProcesses(nvmlDevice_t device, unsigned int* num_items, nvmlProcessInfo_t* procs) const {
+    return tp_rsmi_deviceGetComputeRunningProcesses(procs, num_items);
+  }
+
+  rsmi_status_t deviceGetCount_v2(unsigned int* num_devices) const {
+    return tp_rsmi_deviceGetCount_v2(num_devices);
+  }
+
+  rsmi_status_t deviceGetHandleByIndex_v2 (unsigned int index, nvmlDevice_t* handle) const {
+    *handle = index;
+    return RSMI_STATUS_SUCCESS;
+  }
+
+  rsmi_status_t deviceGetComputeRunningGpus(uint32_t pid, nvmlDevice_t* devices, uint32_t* num_devices) const {
+    return tp_rsmi_deviceGetRunningComputeGpus(pid, devices, num_devices);
+  }
+
+  rsmi_status_t deviceGetP2PStatus(nvmlDevice_t dev_src, nvmlDevice_t dev_dst, nvmlGpuP2PCapsIndex_t p2pCaps, nvmlGpuP2PStatus_t* res) const {
+    rsmi_status_t ret;
+    bool accessible;
+    ret = tp_rsmi_deviceGetP2PStatus(dev_src, dev_dst, &accessible);
+    // Need to change the logic at calling function
+    *res = static_cast<nvmlGpuP2PStatus_t>(!accessible);
+    return ret;
+  }
+
+  rsmi_status_t deviceGetUUID(nvmlDevice_t dev_id, char* uuid_str, unsigned int size) const {
+    // arg1 - uint32_t
+    // arg2 - uint64_t*
+    return tp_rsmi_deviceGetUUID(dev_id, reinterpret_cast<uint64_t *>(uuid_str));
+  }
+  
+  rsmi_status_t deviceGetHandleByUUID(const char* uuid_str, nvmlDevice_t* device) const {
+    // printf("UUID recv'd: %lu\n", *(uint64_t*)uuid_str);
+    rsmi_status_t ret;
+    uint32_t num_devices;
+    ret = tp_rsmi_deviceGetCount_v2(&num_devices);
+    if (ret != 0) {
+      return ret;
+    }
+
+    for (uint32_t i = 0; i < num_devices; i++) {
+      uint64_t uuid;
+      ret = tp_rsmi_deviceGetUUID(i, &uuid);
+      if (ret != 0) {
+        return ret;
+      }
+      // printf("UUID: %lu\n", uuid);
+      if (uuid == *reinterpret_cast<const uint64_t*>(uuid_str)) {
+        *device = i;
+        return RSMI_STATUS_SUCCESS;
+      }
+    }
+
+    return RSMI_STATUS_NOT_FOUND;
+  }
+
+  const char* errorString(nvmlReturn_t result) const {
+    const char* errorStr;
+    tp_rsmi_errorString(result, &errorStr);
+    return errorStr;
+  }
+
+  rsmi_status_t init_v2() {
+    return tp_rsmi_init(static_cast<uint64_t>(0));
+  }
+  rsmi_status_t shutdown() {
+    return tp_rsmi_shutdown();
+  }
+#endif
 };
 
 #undef TP_FORALL_NVML_SYMBOLS
